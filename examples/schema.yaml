@@ -1,0 +1,17 @@
+# 示例 schema
+
+datasets:
+  root_data:
+    dtype: float32
+    shape: [10, 3]
+
+groups:
+  measurements:
+    attrs:
+      version: { value: "1.0", required: true }
+    datasets:
+      sensor:
+        dtype: float32
+        shape: [None, 3]
+        attrs:
+          unit: { value: "m" }

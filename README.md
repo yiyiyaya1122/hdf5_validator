@@ -50,6 +50,23 @@ GUI界面提供以下功能：
 python -m hdf5_validator.cli validate sample.h5 schema.yaml
 ```
 
+### 新增的数据处理子命令（来自 data_deal 项目）
+
+- `find <dir>`: 在目录下查找 `.hdf5` 文件
+- `check-images <file|dir>`: 校验图像是否可被解码
+- `compress <input> <output> [--quality N]`: 将 images 用 JPEG 压缩写回新的 HDF5
+- `filter-frame-length <dir> [--std N]`: 按帧长度统计筛选异常
+- `print-structure <file>`: 打印 HDF5 结构（JSON）
+- `embed-annotation <input_json> <output_pkl> [--model XXX]`: 将注释转为嵌入（需要 transformers/torch）
+
+例如：
+
+```bash
+python -m hdf5_validator.cli find /data/my_datasets
+python -m hdf5_validator.cli check-images /data/my_datasets
+python -m hdf5_validator.cli compress /path/in.hdf5 /path/out.hdf5 --quality 80
+```
+
 ### 4. 在 Python 中调用
 
 ```py

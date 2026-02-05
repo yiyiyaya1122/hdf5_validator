@@ -13,10 +13,14 @@ from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QImage, QPixmap
 import os
 import numpy as np
+import threading
 
 from ..hdf5_model import HDF5Model
 from ..validator import validate_hdf5, load_schema
+from ..data_tools import compress_dataset, find_all_hdf5, check_cam_name, check_image_decoding
 from .image_window import ImageWindow
+import concurrent.futures
+from PyQt5.QtWidgets import QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QSpinBox
 
 
 class MainWindow(QMainWindow):
@@ -40,6 +44,14 @@ class MainWindow(QMainWindow):
         self.current_file_index = -1
         self.selected_data_key = None  # 当前选中的数据字段（用于随帧更新）
         self.image_windows = {}  # 存储图像窗口 {key: ImageWindow}
+
+        # 压缩/批量设置（可通过设置对话框修改）
+        from ..settings import load_settings
+        cfg = load_settings()
+        self.compress_camera_names = list(cfg.get('compress_camera_names', ['cam_high', 'cam_left_wrist', 'cam_right_wrist']))
+        self.batch_workers = int(cfg.get('batch_workers', 4))
+        self.retry_threshold = int(cfg.get('retry_threshold', 3))
+        self.jpeg_quality = int(cfg.get('jpeg_quality', 70))
         
         # 设置样式
         self.setStyleSheet("""
@@ -146,6 +158,15 @@ class MainWindow(QMainWindow):
         file_list_label = QLabel("文件列表:")
         file_list_label.setStyleSheet("font-weight: bold; margin-top: 5px;")
         file_layout.addWidget(file_list_label)
+
+        # Settings 按钮
+        settings_layout = QHBoxLayout()
+        self.settings_btn = QPushButton("设置")
+        self.settings_btn.clicked.connect(self.open_settings_dialog)
+        self.settings_btn.setToolTip('配置相机名称、并发数、重试次数与JPEG质量（支持相机名列表管理与自动检测）')
+        settings_layout.addWidget(self.settings_btn)
+        settings_layout.addStretch()
+        file_layout.addLayout(settings_layout)
         
         self.file_list_widget = QListWidget()
         self.file_list_widget.setMinimumHeight(150)
@@ -181,6 +202,34 @@ class MainWindow(QMainWindow):
             }
         """)
         file_layout.addWidget(self.validate_btn)
+
+        # 压缩按钮 (从 data_tools.compress_dataset 调用)
+        self.compress_btn = QPushButton("压缩并保存")
+        self.compress_btn.clicked.connect(self.compress_current_file)
+        self.compress_btn.setEnabled(False)
+        self.compress_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #FF9800;
+            }
+            QPushButton:hover {
+                background-color: #FB8C00;
+            }
+        """)
+        file_layout.addWidget(self.compress_btn)
+
+        # 批量压缩文件夹按钮
+        self.batch_compress_btn = QPushButton("批量压缩文件夹")
+        self.batch_compress_btn.clicked.connect(self.compress_folder)
+        self.batch_compress_btn.setEnabled(False)
+        self.batch_compress_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #FF6F00;
+            }
+            QPushButton:hover {
+                background-color: #FF5722;
+            }
+        """)
+        file_layout.addWidget(self.batch_compress_btn)
         
         left_layout.addWidget(file_group)
         
@@ -490,9 +539,134 @@ class MainWindow(QMainWindow):
             
             # 启用文件导航按钮
             self.update_file_navigation_buttons()
+
+            # 启用批量压缩按钮（文件夹加载后才启用）
+            self.batch_compress_btn.setEnabled(True)
         else:
             self.statusBar().showMessage("文件夹中没有找到HDF5文件")
             QMessageBox.information(self, "提示", "文件夹中没有找到HDF5文件")
+
+    def open_settings_dialog(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle('设置 - 压缩/批量')
+        form = QFormLayout(dlg)
+
+        from PyQt5.QtWidgets import QListWidget, QHBoxLayout
+
+        # 相机名列表控件，支持添加/删除/自动检测
+        cams_list = QListWidget()
+        for c in self.compress_camera_names:
+            cams_list.addItem(c)
+
+        add_btn = QPushButton('添加')
+        remove_btn = QPushButton('删除')
+        autodetect_btn = QPushButton('自动检测')
+
+        def on_add():
+            text, ok = QFileDialog.getSaveFileName(self, '输入新的相机名（或选择任何文件以输入名称）')
+            # 我们只是想要一个短文本输入，利用对话返回的文件名粘取最后一段作为名字
+            if ok and text:
+                name = text.strip().split('/')[-1]
+                if name and all(name != cams_list.item(i).text() for i in range(cams_list.count())):
+                    cams_list.addItem(name)
+
+        def on_remove():
+            row = cams_list.currentRow()
+            if row >= 0:
+                cams_list.takeItem(row)
+
+        def on_autodetect():
+            detected = []
+            try:
+                if self.hdf5_model:
+                    detected = []
+                    for key in self.hdf5_model.get_image_keys():
+                        # only add non-depth names
+                        if '_depth' not in key:
+                            detected.append(key)
+                elif self.hdf5_files:
+                    # attempt to inspect first file
+                    from ..hdf5_model import HDF5Model
+                    try:
+                        m = HDF5Model(self.hdf5_files[0])
+                        detected = [k for k in m.get_image_keys() if '_depth' not in k]
+                        m.close()
+                    except Exception:
+                        detected = []
+            except Exception:
+                detected = []
+
+            if detected:
+                cams_list.clear()
+                for c in detected:
+                    cams_list.addItem(c)
+
+        add_btn.clicked.connect(on_add)
+        remove_btn.clicked.connect(on_remove)
+        autodetect_btn.clicked.connect(on_autodetect)
+
+        btns_layout = QHBoxLayout()
+        btns_layout.addWidget(add_btn)
+        btns_layout.addWidget(remove_btn)
+        btns_layout.addWidget(autodetect_btn)
+
+        workers_spin = QSpinBox()
+        workers_spin.setMinimum(1)
+        workers_spin.setMaximum(64)
+        workers_spin.setValue(self.batch_workers)
+
+        retry_spin = QSpinBox()
+        retry_spin.setMinimum(0)
+        retry_spin.setMaximum(10)
+        retry_spin.setValue(self.retry_threshold)
+
+        quality_spin = QSpinBox()
+        quality_spin.setMinimum(0)
+        quality_spin.setMaximum(100)
+        quality_spin.setValue(self.jpeg_quality)
+
+        form.addRow('相机名称列表:', cams_list)
+        form.addRow('', btns_layout)
+        form.addRow('并发数量(worker):', workers_spin)
+        form.addRow('重试次数:', retry_spin)
+        form.addRow('JPEG质量(0-100):', quality_spin)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        form.addRow(btns)
+
+        if dlg.exec_() == QDialog.Accepted:
+            # read cam names from list widget
+            new_cams = [cams_list.item(i).text() for i in range(cams_list.count())]
+            # basic validation: non-empty, unique
+            new_cams = [c for c in new_cams if c and c.strip()]
+            seen = set()
+            deduped = []
+            for c in new_cams:
+                if c not in seen:
+                    seen.add(c);
+                    deduped.append(c)
+            self.compress_camera_names = deduped
+
+            self.batch_workers = workers_spin.value()
+            self.retry_threshold = retry_spin.value()
+            self.jpeg_quality = quality_spin.value()
+
+            # persist settings
+            try:
+                from ..settings import save_settings
+                save_settings({
+                    'compress_camera_names': self.compress_camera_names,
+                    'batch_workers': self.batch_workers,
+                    'retry_threshold': self.retry_threshold,
+                    'jpeg_quality': self.jpeg_quality,
+                })
+            except Exception:
+                pass
+
+            self.statusBar().showMessage('设置已更新')
+
     
     def load_hdf5_file(self, file_path):
         """加载HDF5文件"""
@@ -568,6 +742,10 @@ class MainWindow(QMainWindow):
             # 如果已有schema，启用验证按钮
             if self.schema_path:
                 self.validate_btn.setEnabled(True)
+            # 启用压缩按钮（始终允许对当前文件压缩）
+            self.compress_btn.setEnabled(True)
+            # 更新设置按钮状态
+            self.settings_btn.setEnabled(True)
             
             file_name = os.path.basename(file_path)
             QTimer.singleShot(1000, lambda: self.statusBar().showMessage(f"已加载文件: {file_name}"))
@@ -699,6 +877,173 @@ class MainWindow(QMainWindow):
             self.status_progress.setVisible(False)
             QMessageBox.critical(self, "错误", f"验证过程中发生错误: {e}")
             self.statusBar().showMessage("验证失败")
+
+    def compress_current_file(self):
+        """对当前打开的 HDF5 文件执行压缩并保存到用户指定路径。支持进度回调。"""
+        if not self.current_file_path:
+            QMessageBox.warning(self, "警告", "请先打开一个 HDF5 文件再执行压缩")
+            return
+
+        default_name = os.path.splitext(os.path.basename(self.current_file_path))[0] + "_compressed.hdf5"
+        default_dir = os.path.dirname(self.current_file_path)
+        output_path, _ = QFileDialog.getSaveFileName(self, "选择输出压缩文件", os.path.join(default_dir, default_name), "HDF5文件 (*.hdf5 *.h5);;所有文件 (*)")
+        if not output_path:
+            return
+
+        # 更新 UI
+        self.compress_btn.setEnabled(False)
+        self.status_progress.setVisible(True)
+        self.status_progress.setMaximum(100)
+        self.status_progress.setValue(0)
+        self.statusBar().showMessage("正在压缩并保存文件...")
+        QApplication.processEvents()
+
+        def progress_cb(frac, message):
+            pct = int(frac * 100)
+            QTimer.singleShot(0, lambda p=pct, m=message: self._update_progress_and_message(p, m))
+
+        def _worker():
+            try:
+                compress_dataset(self.current_file_path, output_path, jpeg_quality=self.jpeg_quality, progress_callback=progress_cb)
+                QTimer.singleShot(0, lambda: self.on_compress_finished(output_path, True, None))
+            except Exception as ex:
+                QTimer.singleShot(0, lambda: self.on_compress_finished(output_path, False, str(ex)))
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+
+    def _update_progress_and_message(self, value, message):
+        # value may be absolute units (e.g., 0..100) or extended (0..num_files*100)
+        maxv = self.status_progress.maximum() if self.status_progress.maximum() > 0 else 100
+        v = min(maxv, max(0, int(value)))
+        self.status_progress.setValue(v)
+        # use a float percentage with one decimal to avoid integer truncation showing "0%" for small progress
+        float_pct = (v * 100.0) / maxv if maxv > 0 else 0.0
+        pct_str = f"{float_pct:.1f}%"
+        self.statusBar().showMessage(f"压缩: {message} ({pct_str})")
+    def on_compress_finished(self, output_path: str, success: bool, msg: str | None):
+        # 恢复 UI
+        self.compress_btn.setEnabled(True)
+        self.status_progress.setVisible(False)
+        self.status_progress.setMaximum(100)
+        if success:
+            QMessageBox.information(self, "压缩完成", f"压缩文件已保存到:\n{output_path}")
+            self.statusBar().showMessage(f"压缩完成: {os.path.basename(output_path)}")
+        else:
+            QMessageBox.critical(self, "压缩失败", f"压缩过程中发生错误: {msg}")
+            self.statusBar().showMessage("压缩失败")
+
+    def compress_folder(self):
+        """批量压缩一个文件夹中的所有 HDF5 文件（递归查找）。"""
+        # 优先使用当前已打开的文件夹
+        if self.current_folder:
+            folder = self.current_folder
+        else:
+            folder = QFileDialog.getExistingDirectory(self, "选择要压缩的数据文件夹")
+            if not folder:
+                return
+
+        # 选择输出目录
+        default_out = folder.rstrip(os.sep) + "_compressed"
+        out_dir = QFileDialog.getExistingDirectory(self, "选择输出目录（将保存压缩文件）", default_out)
+        if not out_dir:
+            return
+
+        # 查找 hdf5 文件
+        hdf5_files = find_all_hdf5(folder)
+        if not hdf5_files:
+            QMessageBox.information(self, "提示", "未找到任何 HDF5 文件")
+            return
+
+        # UI 更新
+        self.batch_compress_btn.setEnabled(False)
+        self.status_progress.setVisible(True)
+        # 使用更细粒度的整体进度：每个文件细分为 100 单位，便于显示单文件内部进度
+        num_files = len(hdf5_files)
+        self.status_progress.setMaximum(num_files * 100)
+        self.status_progress.setValue(0)
+        self.statusBar().showMessage(f"正在压缩 {num_files} 个文件...")
+        QApplication.processEvents()
+
+        # 并行压缩
+        def make_progress_cb(file_idx, num_files):
+            def _cb(frac, message):
+                # 将单文件进度映射到总体进度（每文件 0..100）
+                local_pct = max(0, min(100, int(frac * 100)))
+                overall_count = file_idx * 100 + local_pct
+                # cap
+                overall_count = min(num_files * 100, overall_count)
+                QTimer.singleShot(0, lambda c=overall_count, m=message: self._update_progress_and_message(c, m))
+            return _cb
+
+        def _worker():
+            failed_files = []
+            num_files = len(hdf5_files)
+
+            def compress_one(src_idx, src):
+                basename = os.path.basename(src)
+                dst = os.path.join(out_dir, basename)
+                # 检查相机字段
+                if not check_cam_name(src, self.compress_camera_names):
+                    return (src, False, 'missing camera fields')
+
+                # 尝试压缩并校验（可重试）
+                ok = False
+                last_err = None
+                for attempt in range(self.retry_threshold):
+                    try:
+                        progress_cb = make_progress_cb(src_idx, num_files)
+                        compress_dataset(src, dst, jpeg_quality=self.jpeg_quality, progress_callback=progress_cb)
+                        if check_image_decoding(dst, camera_names=self.compress_camera_names):
+                            ok = True
+                            break
+                        else:
+                            last_err = 'decoding failed'
+                    except Exception as e:
+                        last_err = str(e)
+                if not ok:
+                    try:
+                        os.remove(dst)
+                    except Exception:
+                        pass
+                    return (src, False, last_err or 'unknown')
+                return (src, True, None)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.batch_workers) as ex:
+                futures = {ex.submit(compress_one, idx, src): (idx, src) for idx, src in enumerate(hdf5_files)}
+                for fut in concurrent.futures.as_completed(futures):
+                    idx, src = futures[fut]
+                    try:
+                        src_path, ok, reason = fut.result()
+                        if not ok:
+                            failed_files.append((src_path, reason))
+                        QTimer.singleShot(0, lambda s=src_path: self.statusBar().showMessage(f"处理完成: {os.path.basename(s)}"))
+                    except Exception as e:
+                        failed_files.append((src, str(e)))
+                        QTimer.singleShot(0, lambda s=src: self.statusBar().showMessage(f"错误: {os.path.basename(s)}"))
+
+            QTimer.singleShot(0, lambda: self.on_batch_compress_finished(out_dir, failed_files))
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+
+    def on_batch_compress_finished(self, out_dir: str, failed_files: list):
+        # 恢复 UI
+        self.batch_compress_btn.setEnabled(True)
+        self.status_progress.setVisible(False)
+        self.status_progress.setMaximum(100)
+
+        if not failed_files:
+            QMessageBox.information(self, "批量压缩完成", f"所有文件已成功压缩并保存到:\n{out_dir}")
+            self.statusBar().showMessage("批量压缩完成")
+        else:
+            msg = f"部分文件压缩失败 ({len(failed_files)}):\n"
+            for f, reason in failed_files[:10]:
+                msg += f" - {os.path.basename(f)}: {reason}\n"
+            if len(failed_files) > 10:
+                msg += f" ... and {len(failed_files)-10} more\n"
+            QMessageBox.warning(self, "批量压缩完成（有失败）", msg)
+            self.statusBar().showMessage(f"批量压缩完成，失败 {len(failed_files)} 个文件")
     
     def update_ui_with_model(self):
         """使用模型数据更新UI"""
